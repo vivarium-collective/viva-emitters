@@ -847,6 +847,16 @@ def np_dtype(val: Any, field_name: str, overrides: Optional[dict[str, str]] = No
     if isinstance(val, np.generic):
         return val.dtype
     if isinstance(val, np.ndarray):
+        # An empty array carries no magnitude information, yet a composite can
+        # emit an empty narrow-int placeholder (e.g. int32, shape (0,)) on the
+        # first tick -- before the real values arrive. Locking the column to that
+        # narrow type then silently wraps every later int64 value cast into it
+        # (v2ecoli#948: RNAP unique indexes like
+        # 576460752303426730 -> 3242). An empty integer array is widened to
+        # int64 so the column can hold whatever comes next; non-empty arrays keep
+        # their own dtype, and empty float arrays are unaffected.
+        if val.size == 0 and np.issubdtype(val.dtype, np.integer):
+            return np.int64
         return val.dtype
     if isinstance(val, (list, tuple)):
         if len(val) > 0:

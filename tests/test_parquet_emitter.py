@@ -147,6 +147,10 @@ class TestHelperFunctions:
         assert np_dtype(np.array([[1, 2], [3, 4]]), "array2d_field") == np.int64
         # Empty arrays still have a dtype
         assert np_dtype(np.array([]), "empty_array_field") == np.float64
+        # An empty *integer* array is widened to int64 so a narrow placeholder on
+        # the first tick can't lock the column and wrap later int64 values (v2ecoli#948).
+        assert np_dtype(np.array([], dtype=np.int32), "empty_int32_field") == np.int64
+        assert np_dtype(np.array([], dtype=np.int64), "empty_int64_field") == np.int64
 
         # Generic override path (no built-in overrides in viva-emitters)
         overrides = {
@@ -512,6 +516,32 @@ class TestParquetEmitterIntegration:
         assert df_sorted["time"].to_list() == [1.0, 2.0, 3.0]
         assert df_sorted["value"].to_list() == [10, 20, 30]
         assert df_sorted["ratio"].to_list() == [0.5, 0.75, 1.0]
+
+    def test_empty_int_first_tick_does_not_wrap_later_int64(self, temp_dir, core):
+        """v2ecoli#948: a column whose first tick is an empty int32 array must not lock
+        the column to int32 and wrap the large int64 values that follow. RNAP
+        unique indexes (e.g. 576460752303426730) were being stored as 3242, so
+        they no longer matched the indexes recorded on their RNAs (v2ecoli#948).
+        """
+        emitter = ParquetEmitter(
+            config={
+                "out_dir": temp_dir,
+                "batch_size": 2,
+                "threaded": False,
+                "metadata": {"experiment_id": "empty_int_first"},
+            },
+            core=core,
+        )
+        emitter.last_batch_future.result()
+        big = 576460752303426730
+        emitter.update({"time": 1.0, "idx": np.array([], dtype=np.int32)})
+        emitter.update({"time": 2.0, "idx": np.array([big, big + 41], dtype=np.int64)})
+        emitter.update({"time": 3.0, "idx": np.array([big + 126], dtype=np.int64)})
+        emitter.close(success=False)
+
+        rows = emitter.query().sort("time")["idx"].to_list()
+        flat = [x for row in rows if row for x in row]
+        assert flat == [big, big + 41, big + 126], flat
 
     def test_update_after_close_rearms_executor(self, temp_dir, core):
         """The emitter must survive a close()/update() across a generation
