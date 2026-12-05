@@ -1558,7 +1558,7 @@ wheels = [
 
 [[package]]
 name = "viva-emitters"
-version = "0.4.4"
+version = "0.4.8"
 source = { editable = "." }
 dependencies = [
     { name = "bigraph-schema" },
@@ -1595,7 +1595,6 @@ xarray = [
     { name = "bottleneck" },
     { name = "fsspec" },
     { name = "pint" },
-    { name = "unum" },
     { name = "xarray" },
     { name = "zarr" },
     { name = "zarrs" },
@@ -1624,7 +1623,6 @@ requires-dist = [
     { name = "tqdm", marker = "extra == 'dev'" },
     { name = "tqdm", marker = "extra == 'parquet'" },
     { name = "unum", marker = "extra == 'dev'" },
-    { name = "unum", marker = "extra == 'xarray'" },
     { name = "xarray", marker = "extra == 'dev'", specifier = ">=2026.4" },
     { name = "xarray", marker = "extra == 'xarray'", specifier = ">=2026.4" },
     { name = "zarr", marker = "extra == 'dev'", specifier = ">=3.1.6,<3.4" },
