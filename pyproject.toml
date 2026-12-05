@@ -39,7 +39,12 @@ xarray = [
     "bottleneck",
     "fsspec",
     "pint",
-    "unum",
+    # NOTE: `unum` is intentionally NOT in this install-facing extra. It ships only
+    # as a source sdist on PyPI (no wheel), so prebuilt-only installers (e.g.
+    # Claude Science / vivarium-workbench -> viva-emitters[xarray]) fail building
+    # it. The xarray emitter imports it optionally (xarray_emitter/view.py); units
+    # work via a unit string or a pint.Unit without it. It stays in `dev` below so
+    # its code path is still exercised in CI.
 ]
 dev = [
     "pytest",

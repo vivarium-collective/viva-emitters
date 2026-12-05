@@ -20,8 +20,15 @@ from typing import Any, Self
 import numpy as np
 from xarray.core.datatree import NodePath
 
-import unum
 import pint
+
+try:
+    import unum
+except ModuleNotFoundError:
+    # unum ships only as a source sdist on PyPI (no wheel), so environments that
+    # install prebuilt packages only (e.g. Claude Science) cannot build it. It is
+    # optional: unit-bearing leaves still work via a unit string or a pint.Unit.
+    unum = None
 
 from .utils import emitter_arg_error, HierarchyPath, get_in, dict_to_paths
 from .emit_path import EmitPath
@@ -127,7 +134,7 @@ class LeafView:
                         f"\"{self.path}\", but received: {u}")
             case pint.Unit() as u:
                 self.unit = f"[{u}]"
-            case unum.Unum() as u:
+            case u if unum is not None and isinstance(u, unum.Unum):
                 if u.asNumber() != 1.0:
                     raise ValueError(
                         f"No numerical value expected in `.unit` for "
