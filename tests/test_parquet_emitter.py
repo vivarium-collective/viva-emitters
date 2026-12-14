@@ -368,7 +368,7 @@ class TestSplitStructuredArrays:
         np.testing.assert_array_equal(out["bulk__count"], np.array([10, 20], dtype="i8"))
 
     def test_split_structured_arrays_drops_bookkeeping_fields(self):
-        """Fields matching ``_is_bookkeeping_field`` are silently dropped."""
+        """Mass-bookkeeping fields are dropped; ``_entryState`` is preserved."""
         rec = np.array(
             [(1, 10, 0.5, 1.0, 1), (2, 20, 0.6, 2.0, 0)],
             dtype=[
@@ -381,11 +381,32 @@ class TestSplitStructuredArrays:
         )
         out = _split_structured_arrays({"unique": rec})
 
-        assert set(out.keys()) == {"unique__id", "unique__count"}
+        assert set(out.keys()) == {"unique__id", "unique__count", "unique___entryState"}
         assert "unique__protein_submass" not in out
         assert "unique__massDiff_water" not in out
         assert "unique__massDiff_" not in out
-        assert "unique___entryState" not in out
+
+    def test_split_structured_arrays_preserves_entry_state(self):
+        """``_entryState`` is kept so free slots can be told from live molecules.
+
+        Regression for the ParquetEmitter dropping the one field that marks
+        which rows of a unique-molecule array are live vs free (unallocated)
+        slots. With it dropped, every other projected field held free slots a
+        reader could not distinguish from real molecules.
+        """
+        rec = np.array(
+            [(100, 1), (0, 0), (200, 1)],
+            dtype=[("id", "i8"), ("_entryState", "i1")],
+        )
+        out = _split_structured_arrays({"unique": rec})
+
+        assert "unique___entryState" in out
+        np.testing.assert_array_equal(
+            out["unique___entryState"], np.array([1, 0, 1], dtype="i1")
+        )
+        # The liveness flag aligns row-for-row with the array's other fields,
+        # so a reader can filter to live molecules (``_entryState == 1``).
+        np.testing.assert_array_equal(out["unique__id"], np.array([100, 0, 200], dtype="i8"))
 
     def test_split_structured_arrays_passthrough_non_structured(self):
         """Scalars, lists, and plain (non-record) ndarrays pass through unchanged."""
@@ -415,8 +436,8 @@ class TestSplitStructuredArrays:
         assert _is_bookkeeping_field("_submass")
         assert _is_bookkeeping_field("massDiff_water")
         assert _is_bookkeeping_field("massDiff_")
-        assert _is_bookkeeping_field("_entryState")
         # Non-matches.
+        assert not _is_bookkeeping_field("_entryState")    # liveness flag — preserved
         assert not _is_bookkeeping_field("id")
         assert not _is_bookkeeping_field("count")
         assert not _is_bookkeeping_field("submass_count")  # not the suffix

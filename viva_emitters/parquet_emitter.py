@@ -949,7 +949,14 @@ def _is_bookkeeping_field(name: str) -> bool:
       bulk-molecule structured arrays
     - ``massDiff_*`` — per-instance mass-delta columns commonly attached
       to per-molecule metadata arrays
-    - ``_entryState`` — internal allocator tombstone / liveness flag
+
+    Note: ``_entryState`` is NOT treated as bookkeeping and is preserved.
+    For unique-molecule arrays (``unique.RNA``, ``unique.active_RNAP``, …)
+    the array carries free (unallocated) slots alongside live molecules, and
+    ``_entryState`` is the liveness/tombstone flag that tells them apart —
+    dropping it left every other projected field of the same array holding
+    free slots that a reader could not distinguish from real molecules.
+    Keeping it as a column lets readers filter to live rows downstream.
 
     Callers that want every field preserved should not call
     :func:`_split_structured_arrays`.
@@ -957,7 +964,6 @@ def _is_bookkeeping_field(name: str) -> bool:
     return (
         name.endswith("_submass")
         or name.startswith("massDiff_")
-        or name == "_entryState"
     )
 
 
