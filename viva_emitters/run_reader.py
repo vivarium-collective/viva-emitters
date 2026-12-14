@@ -150,6 +150,34 @@ def by_generation(df: pl.DataFrame) -> dict[int, pl.DataFrame]:
 # ---------------------------------------------------------------------------
 
 
+def _frames_from_triples(triples):
+    """Stack per-tick ``(generation, time, array)`` triples into ``(abs_times, values)``.
+
+    Shared by the sqlite / parquet / xarray :py:meth:`RunReader.frames` backends: orders by
+    ``(generation, time)``, computes the stitched cumulative ``abs_time`` via
+    :func:`_cumulative_time` (so the time axis matches :py:meth:`RunReader.series`), and stacks
+    the per-tick arrays time-major with numpy.
+
+    Returns ``(times: np.ndarray[t], values: np.ndarray[t, ...])`` — ``values`` preserves each
+    tick's full array shape (a scalar observable yields shape ``[t]``). Empty arrays when there
+    are no ticks.
+    """
+    import numpy as np
+
+    if not triples:
+        return np.asarray([], dtype=float), np.empty((0,), dtype=float)
+    df = pl.DataFrame({
+        "generation": pl.Series([int(t[0]) for t in triples], dtype=pl.Int64),
+        "time": pl.Series([float(t[1]) for t in triples], dtype=pl.Float64),
+        "_idx": pl.Series(list(range(len(triples))), dtype=pl.Int64),
+    }).sort(["generation", "time"])
+    df = _cumulative_time(df)            # keeps _idx, re-sorts by (generation, time), adds abs_time
+    order = df["_idx"].to_list()
+    times = np.asarray(df["abs_time"].to_list(), dtype=float)
+    values = np.stack([np.asarray(triples[i][2]) for i in order])
+    return times, values
+
+
 def _dig(state: dict, dotted_path: str):
     """Navigate a nested dict by dotted path.
 
@@ -399,6 +427,104 @@ class RunReader:
         if self._kind == "xarray":
             return self._xarray_series(observable)
         raise ValueError(f"Unknown kind: {self._kind!r}")
+
+    def frames(self, observable: str):
+        """Return ``(times, values)`` for an observable — the WHOLE array at each tick.
+
+        The array-aware companion to :py:meth:`series`: where ``series`` returns a scalar
+        ``value`` column (and so cannot represent a vector/array observable without losing it),
+        ``frames`` returns the full per-tick array stacked over time. This is the public
+        replacement for reaching into the private ``_sqlite_rows`` to read array observables.
+
+        Args:
+            observable: Backend-native observable id as listed by :py:meth:`observables`
+                (e.g. ``"listeners.monomer_counts"``, or ``"bulk"`` for bulk counts).
+
+        Returns:
+            ``(times, values)`` where ``times`` is an ``np.ndarray[t]`` of cumulative
+            ``abs_time`` (stitched across generations, as in :py:meth:`series`) and ``values``
+            is an ``np.ndarray[t, ...]`` — the observable's value at each tick, time-major, with
+            its per-tick shape preserved (a scalar observable yields shape ``[t]``). Both empty
+            when the run has no ticks.
+
+        Raises:
+            KeyError: If ``observable`` is not present in this run.
+        """
+        if self._kind == "sqlite":
+            return self._sqlite_frames(observable)
+        if self._kind == "parquet":
+            return self._parquet_frames(observable)
+        if self._kind == "xarray":
+            return self._xarray_frames(observable)
+        raise ValueError(f"Unknown kind: {self._kind!r}")
+
+    def _sqlite_frames(self, observable: str):
+        import numpy as np
+
+        rows = self._sqlite_rows()
+        if not rows:
+            return np.asarray([], dtype=float), np.empty((0,), dtype=float)
+        _, _, _, first_state = rows[0]
+        _dig(first_state, observable)        # KeyError if absent (same contract as series)
+        sim_ids = sorted(set(r[0] for r in rows))
+        gen_map = _sim_ids_to_gen_map(sim_ids)
+        triples = []
+        for sim_id, _step, gtime, state in rows:
+            gen = state.get("generation")
+            if gen is None:
+                gen = gen_map.get(sim_id, 0)
+            try:
+                val = _dig(state, observable)
+            except KeyError:
+                continue
+            triples.append((int(gen), float(gtime if gtime is not None else 0.0), np.asarray(val)))
+        return _frames_from_triples(triples)
+
+    def _parquet_frames(self, observable: str):
+        import numpy as np
+
+        from viva_emitters.parquet_emitter import list_columns
+
+        _, data_col = self._resolve_observable_col(observable)
+        conn, history_sql = self._parquet_conn_sql()
+        if not list_columns(conn, history_sql, data_col):
+            raise KeyError(observable)
+        all_cols = list_columns(conn, history_sql)
+        time_col = "global_time" if "global_time" in all_cols else "time"
+        df = conn.sql(
+            f'SELECT generation, {time_col} AS time, "{data_col}" AS value '
+            f'FROM ({history_sql}) ORDER BY generation, {time_col}'
+        ).pl()
+        if df.is_empty():
+            return np.asarray([], dtype=float), np.empty((0,), dtype=float)
+        triples = [
+            (int(g), float(t), np.asarray(v))
+            for g, t, v in zip(df["generation"].to_list(), df["time"].to_list(), df["value"].to_list())
+        ]
+        return _frames_from_triples(triples)
+
+    def _xarray_frames(self, observable: str):
+        import numpy as np
+
+        dt = self._xarray_open()
+        node_path = "/" + observable.replace(".", "/")
+        if node_path not in dt.groups:
+            raise KeyError(observable)
+        node_ds = dt[node_path].ds
+        time_ds = self._xarray_time_ds(dt)
+        gen_info = self._xarray_gen_info(dt)
+        triples = []
+        for gen, _coo_name, time_var in gen_info:
+            var_name = f"generation={gen}"
+            if var_name not in node_ds.data_vars or time_var not in time_ds.data_vars:
+                continue
+            times = np.asarray(time_ds[time_var].values).ravel()
+            arr = np.asarray(node_ds[var_name].values)     # time-major: axis 0 is the tick
+            for i, t in enumerate(times):
+                triples.append((int(gen), float(t), arr[i]))
+        if not triples:
+            raise KeyError(observable)
+        return _frames_from_triples(triples)
 
     def summary(self) -> dict:
         """Canonical quantitative summary of the run — the shape every recorded
