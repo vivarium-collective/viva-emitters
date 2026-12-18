@@ -171,21 +171,31 @@ class TestHelperFunctions:
             np_dtype(complex(1, 2), "complex_field")
 
     def test_union_pl_dtypes(self):
-        # Basic types
+        # Same-signedness integers widen to the wider of the pair (#66): a
+        # numpy int32 field converted with tolist() re-infers as Int64 on a
+        # later tick, and refusing that union silently drops the column.
+        assert union_pl_dtypes(pl.Int32, pl.Int64, "widen") == pl.Int64
+        assert union_pl_dtypes(pl.Int64, pl.Int32, "widen") == pl.Int64
+        assert union_pl_dtypes(pl.UInt16, pl.UInt32, "widen") == pl.UInt32
+        # Mixed signed/unsigned stays ambiguous and still refuses.
         with pytest.raises(
             TypeError, match=re.escape("Incompatible inner types for field")
         ):
-            union_pl_dtypes(pl.Int32, pl.Int64, "fail")
+            union_pl_dtypes(pl.Int32, pl.UInt32, "mixed_sign")
+        # Non-integer incompatibilities still refuse.
         with pytest.raises(
             TypeError, match=re.escape("Incompatible inner types for field")
         ):
             union_pl_dtypes(pl.Float32, pl.String, "fail")
 
-        # Nested types
-        with pytest.raises(
-            TypeError, match=re.escape("Incompatible inner types for field")
-        ):
-            union_pl_dtypes(pl.List(pl.Int16), pl.List(pl.Int64), "nest")
+        # Nested types: the widening recurses through List wrappers, so the
+        # #66 shape case List(List(Int32)) + List(List(Int64)) is kept.
+        assert union_pl_dtypes(
+            pl.List(pl.Int16), pl.List(pl.Int64), "nest"
+        ) == pl.List(pl.Int64)
+        assert union_pl_dtypes(
+            pl.List(pl.List(pl.Int32)), pl.List(pl.List(pl.Int64)), "nest2"
+        ) == pl.List(pl.List(pl.Int64))
         with pytest.raises(
             TypeError, match=re.escape("Incompatible inner types for field")
         ):
@@ -639,6 +649,48 @@ class TestParquetEmitterIntegration:
         df_sorted = df.sort("time")
         assert df_sorted["time"].to_list() == [1.0, 2.0]
         assert df_sorted["keep"].to_list() == [10, 20]
+
+    def test_2d_int_column_survives_row_count_change(self, temp_dir, core):
+        """A 2-D int32 field whose row count changes mid-run must be KEPT, not
+        dropped (viva-emitters#66).
+
+        While the shape is fixed the field rides the numpy fast path as
+        ``List(List(Int32))``. On the first tick with a new row count the fast
+        path bails, ``update()`` converts with ``tolist()`` (plain Python ints,
+        which Polars types ``Int64``), and ``union_pl_dtypes`` used to refuse
+        ``Int32`` vs ``Int64`` and ``_drop_column`` wiped it for the rest of the
+        run. Now the union widens same-signedness integers, so the column — the
+        only record of which chromosome each new copy belongs to — survives.
+        """
+        import numpy as np
+
+        emitter = ParquetEmitter(
+            config={
+                "out_dir": temp_dir,
+                "batch_size": 8,  # keep all three ticks in one batch
+                "threaded": False,
+                "metadata": {"experiment_id": "two_d_int"},
+            },
+            core=core,
+        )
+        emitter.last_batch_future.result()
+
+        small = np.array([[1, 2], [-1, -1], [-1, -1]], dtype=np.int32)  # (3, 2)
+        grown = np.array(
+            [[1, 2], [3, 4], [5, 6], [-1, -1], [-1, -1], [-1, -1], [-1, -1]],
+            dtype=np.int32,
+        )  # (7, 2) — a replication round adds four domains
+        emitter.update({"time": 1.0, "child_domains": small})
+        emitter.update({"time": 2.0, "child_domains": small})
+        emitter.update({"time": 3.0, "child_domains": grown})
+        emitter.close(success=False)
+
+        assert "child_domains" not in emitter._dropped_cols
+        df = emitter.query().sort("time")
+        assert "child_domains" in df.columns
+        rows = df["child_domains"].to_list()
+        assert rows[0] == small.tolist()
+        assert rows[2] == grown.tolist()  # the post-change tick is intact
 
     def test_absent_numpy_column_is_null_not_fabricated_zero(
         self, temp_dir, core

@@ -866,6 +866,29 @@ def np_dtype(val: Any, field_name: str, overrides: Optional[dict[str, str]] = No
     raise ValueError(f"{field_name} has unsupported type {type(val)}.")
 
 
+def _int_supertype(
+    dt1: pl.DataType | DataTypeClass,
+    dt2: pl.DataType | DataTypeClass,
+) -> Optional[pl.DataType | DataTypeClass]:
+    """Widen two same-signedness integer dtypes to the wider of the pair.
+
+    ``Int32`` + ``Int64`` → ``Int64`` (and likewise for the unsigned family).
+    This is the lossless union of two integers of the same signedness, which is
+    exactly what happens when a numpy ``int32`` field is converted with
+    ``tolist()`` (Python ints) and Polars re-infers it as ``Int64`` on a later
+    tick. Mixed signed/unsigned pairs are left to the caller (ambiguous range),
+    so this returns ``None`` for them.
+    """
+    signed = [pl.Int8, pl.Int16, pl.Int32, pl.Int64]
+    unsigned = [pl.UInt8, pl.UInt16, pl.UInt32, pl.UInt64]
+    for group in (signed, unsigned):
+        i1 = next((i for i, t in enumerate(group) if dt1 == t), None)
+        i2 = next((i for i, t in enumerate(group) if dt2 == t), None)
+        if i1 is not None and i2 is not None:
+            return group[max(i1, i2)]
+    return None
+
+
 def union_pl_dtypes(
     dt1: pl.DataType | DataTypeClass,
     dt2: pl.DataType | DataTypeClass,
@@ -875,6 +898,12 @@ def union_pl_dtypes(
     """
     Returns the more specific data type when combining two Polars datatypes.
     Mainly intended to fill out nested List types that contain Nulls.
+
+    Two integer dtypes of the same signedness are widened to the larger of the
+    pair (``Int32`` + ``Int64`` → ``Int64``) rather than refused — see
+    :func:`_int_supertype` — so a numpy ``int32`` field that Polars re-infers as
+    ``Int64`` after a ``tolist()`` conversion keeps its column instead of being
+    dropped.
 
     Args:
         dt1: First Polars datatype
@@ -909,6 +938,10 @@ def union_pl_dtypes(
 
     if dt1 == dt2:
         return dt1
+
+    widened = _int_supertype(dt1, dt2)
+    if widened is not None:
+        return widened
 
     raise TypeError(
         f"Incompatible inner types for field {k}: {dt1} and {dt2}."
